@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Multi-Document Action History Manager</title>
+  <link rel="stylesheet" href="https://docs.getgrist.com/grist-themes.css" />
+  <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: var(--grist-theme-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      font-size: var(--grist-theme-medium-font-size, 13px);
+      background-color: var(--grist-theme-widget-bg, #ffffff);
+      color: var(--grist-theme-text, #262633);
+      padding: 16px;
+      margin: 0;
+    }
+    .section {
+      margin-bottom: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    label {
+      color: var(--grist-theme-text-light, #767680);
+      font-weight: 500;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="number"] {
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: inherit;
+      background-color: var(--grist-theme-input-bg, #ffffff);
+      color: var(--grist-theme-text, #262633);
+      border: 1px solid var(--grist-theme-input-border, #d9d9d9);
+      border-radius: 4px;
+    }
+    input:focus {
+      outline: none;
+      border-color: var(--grist-theme-control-primary-bg, #16b378);
+    }
+    input[type="text"],
+    input[type="password"] {
+      flex: 1;
+      min-width: 180px;
+    }
+    input[type="number"] {
+      width: 72px;
+    }
+    .stats {
+      background-color: var(--grist-theme-bg-secondary, #f7f7f7);
+      border: 1px solid var(--grist-theme-page-panels-border, #d9d9d9);
+      border-radius: 4px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 14px;
+      align-items: center;
+    }
+    .value {
+      color: var(--grist-theme-text, #262633);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      word-break: break-all;
+    }
+    button {
+      padding: 6px 12px;
+      font: inherit;
+      border-radius: 4px;
+      cursor: pointer;
+      border: 1px solid var(--grist-theme-control-primary-bg, #16b378);
+      background: var(--grist-theme-control-primary-bg, #16b378);
+      color: var(--grist-theme-control-primary-fg, #ffffff);
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+    button:hover {
+      background: var(--grist-theme-control-primary-hover-bg, #009058);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    #status {
+      font-size: var(--grist-theme-small-font-size, 12px);
+      color: var(--grist-theme-text-light, #767680);
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="section row">
+    <input id="apiKeyInput" type="password" placeholder="Owner API Key (stored in widget options)" />
+    <button id="saveKeyBtn" class="btn-secondary">Save Key</button>
+    <button id="clearKeyBtn" class="btn-secondary" title="Remove key from widget options">Clear</button>
+  </div>
+
+  <div class="section row">
+    <input id="docIdInput" type="text" placeholder="Target Doc ID or Grist Doc URL" />
+    <button id="currentDocBtn" class="btn-secondary" title="Use this host document">This Doc</button>
+  </div>
+
+  <div class="stats">
+    <div class="stats-grid">
+      <label>Target Doc:</label>
+      <span class="value" id="activeDocLabel">—</span>
+      <label>Actions Count:</label>
+      <span class="value" id="actionCount">—</span>
+      <label>Total Size:</label>
+      <span class="value" id="totalSize">—</span>
+    </div>
+  </div>
+
+  <div class="section row">
+    <button id="measureBtn" class="btn-secondary">Measure Size</button>
+    <label for="keepInput">Keep:</label>
+    <input id="keepInput" type="number" min="1" value="1" />
+    <button id="pruneBtn" class="btn-danger">Truncate History</button>
+  </div>
+
+  <div id="status">Initializing widget...</div>
+
+  <script>
+    const OPTION_API_KEY = 'ownerApiKey';
+
+    const apiKeyInput = document.getElementById('apiKeyInput');
+    const saveKeyBtn = document.getElementById('saveKeyBtn');
+    const clearKeyBtn = document.getElementById('clearKeyBtn');
+    const docIdInput = document.getElementById('docIdInput');
+    const currentDocBtn = document.getElementById('currentDocBtn');
+    const activeDocLabel = document.getElementById('activeDocLabel');
+    const actionCountEl = document.getElementById('actionCount');
+    const totalSizeEl = document.getElementById('totalSize');
+    const measureBtn = document.getElementById('measureBtn');
+    const keepInput = document.getElementById('keepInput');
+    const pruneBtn = document.getElementById('pruneBtn');
+    const statusEl = document.getElementById('status');
+
+    let serverRoot = '';
+    let hostDocId = '';
+    let hostBaseUrl = '';
+    let isFullAccess = false;
+    let initialLoadDone = false;
+
+    function parseDocId(raw) {
+      const val = (raw || '').trim();
+      if (!val) return '';
+      const urlMatch = val.match(/\/(?:doc|docs)\/([a-zA-Z0-9_-]+)/);
+      return urlMatch ? urlMatch[1] : val;
+    }
+
+    function formatBytes(bytes) {
+      if (bytes === 0) return '0 B';
+      const mib = (bytes / 1048576).toFixed(2);
+      const mb = (bytes / 1000000).toFixed(2);
+      return `${bytes.toLocaleString()} B (${mib} MiB / ${mb} MB)`;
+    }
+
+    function buildColumnSizeExpr(colName) {
+      const quoted = `"${colName.replace(/"/g, '""')}"`;
+      return `CASE typeof(${quoted}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE LENGTH(CAST(${quoted} AS BLOB)) END`;
+    }
+
+    async function ensureServerInfo() {
+      if (serverRoot && hostDocId) return;
+      const { baseUrl } = await grist.docApi.getAccessToken({ readOnly: false });
+      hostBaseUrl = baseUrl.replace(/\/$/, '');
+      hostDocId = await grist.docApi.getDocName();
+      serverRoot = hostBaseUrl.replace(/\/api\/docs\/[^/]+$/, '');
+    }
+
+    // Use ?auth= query param to avoid CORS preflight failures on cross-origin/sandboxed iframes
+    async function getTargetRequestConfig(targetDocId) {
+      await ensureServerInfo();
+      const apiKey = apiKeyInput.value.trim();
+
+      if (apiKey) {
+        const base = (targetDocId === hostDocId && hostBaseUrl)
+          ? hostBaseUrl
+          : `${serverRoot}/api/docs/${encodeURIComponent(targetDocId)}`;
+        return {
+          docBaseUrl: base,
+          queryAuth: `?auth=${encodeURIComponent(apiKey)}`,
+          headers: { 'Content-Type': 'application/json' }
+        };
+      }
+
+      if (targetDocId === hostDocId && isFullAccess) {
+        const { token, baseUrl } = await grist.docApi.getAccessToken({ readOnly: false });
+        return {
+          docBaseUrl: baseUrl.replace(/\/$/, ''),
+          queryAuth: `?auth=${encodeURIComponent(token)}`,
+          headers: { 'Content-Type': 'application/json' }
+        };
+      }
+
+      throw new Error('Enter and save your Owner API Key to manage external documents.');
+    }
+
+    async function runSql(targetDocId, sql) {
+      const { docBaseUrl, queryAuth, headers } = await getTargetRequestConfig(targetDocId);
+      const url = `${docBaseUrl}/sql${queryAuth}`;
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ sql: sql.trim().replace(/;+$/, '') })
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`SQL HTTP ${resp.status}: ${errText}`);
+        }
+        const data = await resp.json();
+        return (data.records || []).map(r => r.fields);
+      } catch (err) {
+        if (err.message === 'Failed to fetch') {
+          throw new Error(`Failed to fetch (${docBaseUrl}/sql). Check that the Doc ID exists, your API key is valid, and CORS/network allows requests to ${serverRoot}.`);
+        }
+        throw err;
+      }
+    }
+
+    function setBusy(busy) {
+      measureBtn.disabled = busy;
+      pruneBtn.disabled = busy;
+      currentDocBtn.disabled = busy;
+    }
+
+    async function measureTargetDoc() {
+      const targetDocId = parseDocId(docIdInput.value);
+      if (!targetDocId) {
+        statusEl.textContent = 'Enter a Target Doc ID or select a row in a bound table.';
+        return;
+      }
+
+      docIdInput.value = targetDocId;
+      activeDocLabel.textContent = targetDocId;
+      setBusy(true);
+      statusEl.textContent = `Measuring ${targetDocId}...`;
+
+      try {
+        let columns = [];
+        try {
+          const schemaRows = await runSql(targetDocId, "SELECT name FROM pragma_table_info('_gristsys_ActionHistory')");
+          columns = schemaRows.map(r => r.name);
+        } catch (schemaErr) {
+          if (schemaErr.message.startsWith('Failed to fetch')) throw schemaErr;
+          const sample = await runSql(targetDocId, "SELECT * FROM _gristsys_ActionHistory LIMIT 1");
+          if (sample.length > 0) columns = Object.keys(sample[0]);
+        }
+
+        if (columns.length === 0) {
+          actionCountEl.textContent = '0';
+          totalSizeEl.textContent = '0 B';
+          statusEl.textContent = 'Table is empty.';
+          return;
+        }
+
+        const rowExpr = columns.map(buildColumnSizeExpr).join(' + ');
+        const rows = await runSql(
+          targetDocId,
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(${rowExpr}), 0) AS total_bytes FROM _gristsys_ActionHistory`
+        );
+
+        const stats = rows[0] || { cnt: 0, total_bytes: 0 };
+        actionCountEl.textContent = Number(stats.cnt).toLocaleString();
+        totalSizeEl.textContent = formatBytes(Number(stats.total_bytes));
+        statusEl.textContent = `Ready (${targetDocId === hostDocId ? 'Host Doc' : 'External Doc'}).`;
+      } catch (err) {
+        actionCountEl.textContent = '—';
+        totalSizeEl.textContent = '—';
+        statusEl.textContent = `Error: ${err.message}`;
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    grist.ready({
+      requiredAccess: 'full',
+      columns: [
+        { name: 'DocId', title: 'Target Document ID', type: 'Text', optional: true }
+      ]
+    });
+
+    grist.onOptions(async (options, interaction) => {
+      isFullAccess = Boolean(interaction && interaction.accessLevel === 'full');
+      saveKeyBtn.disabled = !isFullAccess;
+      clearKeyBtn.disabled = !isFullAccess;
+
+      if (options && typeof options[OPTION_API_KEY] === 'string') {
+        apiKeyInput.value = options[OPTION_API_KEY];
+      } else if (!options || !(OPTION_API_KEY in options)) {
+        apiKeyInput.value = '';
+      }
+
+      if (!initialLoadDone) {
+        initialLoadDone = true;
+        try {
+          await ensureServerInfo();
+          if (!docIdInput.value.trim()) {
+            docIdInput.value = hostDocId;
+          }
+          await measureTargetDoc();
+        } catch (_) {
+          statusEl.textContent = 'Set widget access to "Full document access" or enter an Owner API Key.';
+        }
+      }
+    });
+
+    grist.onRecord((record) => {
+      const mapped = grist.mapColumnNames(record);
+      if (mapped && mapped.DocId) {
+        const extracted = parseDocId(String(mapped.DocId));
+        if (extracted && extracted !== docIdInput.value.trim()) {
+          docIdInput.value = extracted;
+          measureTargetDoc();
+        }
+      }
+    });
+
+    saveKeyBtn.addEventListener('click', async () => {
+      const key = apiKeyInput.value.trim();
+      try {
+        await grist.setOption(OPTION_API_KEY, key);
+        statusEl.textContent = 'API key saved to widget options.';
+        if (docIdInput.value.trim()) await measureTargetDoc();
+      } catch (err) {
+        statusEl.textContent = `Failed to save option: ${err.message}`;
+      }
+    });
+
+    clearKeyBtn.addEventListener('click', async () => {
+      try {
+        await grist.setOption(OPTION_API_KEY, '');
+        apiKeyInput.value = '';
+        statusEl.textContent = 'API key cleared from widget options.';
+      } catch (err) {
+        statusEl.textContent = `Failed to clear option: ${err.message}`;
+      }
+    });
+
+    currentDocBtn.addEventListener('click', async () => {
+      await ensureServerInfo();
+      docIdInput.value = hostDocId;
+      measureTargetDoc();
+    });
+
+    measureBtn.addEventListener('click', measureTargetDoc);
+
+    docIdInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') measureTargetDoc();
+    });
+
+    pruneBtn.addEventListener('click', async () => {
+      const targetDocId = parseDocId(docIdInput.value);
+      if (!targetDocId) {
+        statusEl.textContent = 'Enter a Target Doc ID first.';
+        return;
+      }
+
+      const keep = Math.max(1, parseInt(keepInput.value, 10) || 1);
+      keepInput.value = keep;
+
+      if (!confirm(`Delete all action history in "${targetDocId}" except the last ${keep} action(s)? This cannot be undone.`)) {
+        return;
+      }
+
+      setBusy(true);
+      statusEl.textContent = `Truncating history for ${targetDocId}...`;
+
+      try {
+        const { docBaseUrl, queryAuth, headers } = await getTargetRequestConfig(targetDocId);
+        const resp = await fetch(`${docBaseUrl}/states/remove${queryAuth}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ keep })
+        });
+
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${errText}`);
+        }
+
+        await measureTargetDoc();
+        statusEl.textContent = `Done. Kept the last ${keep} action(s) in ${targetDocId}.`;
+      } catch (err) {
+        if (err.message === 'Failed to fetch') {
+          statusEl.textContent = `Truncate error: Failed to fetch (${serverRoot}/api/docs/${targetDocId}/states/remove).`;
+        } else {
+          statusEl.textContent = `Truncate error: ${err.message}`;
+        }
+        setBusy(false);
+      }
+    });
+  </script>
+</body>
+</html>
