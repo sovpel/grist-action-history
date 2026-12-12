@@ -99,13 +99,13 @@
 <body>
   <div class="section row">
     <input id="apiKeyInput" type="password" placeholder="Owner API Key (stored locally in your browser)" />
-    <button id="saveKeyBtn" class="btn-secondary">Save Key</button>
-    <button id="clearKeyBtn" class="btn-secondary" title="Remove key from browser localStorage">Clear</button>
+    <button id="saveKeyBtn">Save Key</button>
+    <button id="clearKeyBtn" title="Remove key from browser localStorage">Clear</button>
   </div>
 
   <div class="section row">
     <input id="docIdInput" type="text" placeholder="Target Doc ID or Grist Doc URL" />
-    <button id="currentDocBtn" class="btn-secondary" title="Use this host document">This Doc</button>
+    <button id="currentDocBtn" title="Use this host document">This Doc</button>
   </div>
 
   <div class="stats">
@@ -192,15 +192,11 @@
       const { baseUrl } = await grist.docApi.getAccessToken({ readOnly: false });
       hostBaseUrl = baseUrl.replace(/\/$/, '');
       const match = hostBaseUrl.match(/^(https?:\/\/.+)\/api\/docs\/([^/?#]+)/);
-      if (match) {
-        serverRoot = match[1];
-        hostDocId = match[2];
-      } else {
-        hostDocId = await grist.docApi.getDocName();
-        serverRoot = hostBaseUrl.replace(/\/api\/docs\/[^/]+$/, '');
-      }
+      hostDocId = await grist.docApi.getDocName();
+      serverRoot = hostBaseUrl.replace(/\/api\/docs\/[^/]+$/, '');
     }
 
+    // Use standard Application/JSON + X-Requested-With, and GET for /sql
     async function getTargetRequestConfig(targetDocId) {
       await ensureServerInfo();
       const apiKey = apiKeyInput.value.trim();
@@ -211,8 +207,11 @@
           : `${serverRoot}/api/docs/${encodeURIComponent(targetDocId)}`;
         return {
           docBaseUrl: base,
-          queryAuth: `?auth=${encodeURIComponent(apiKey)}`,
-          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }
+          authParam: `auth=${encodeURIComponent(apiKey)}`,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          }
         };
       }
 
@@ -220,8 +219,11 @@
         const { token, baseUrl } = await grist.docApi.getAccessToken({ readOnly: false });
         return {
           docBaseUrl: baseUrl.replace(/\/$/, ''),
-          queryAuth: `?auth=${encodeURIComponent(token)}`,
-          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }
+          authParam: `auth=${encodeURIComponent(token)}`,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          }
         };
       }
 
@@ -229,13 +231,17 @@
     }
 
     async function runSql(targetDocId, sql) {
-      const { docBaseUrl, queryAuth, headers } = await getTargetRequestConfig(targetDocId);
-      const url = `${docBaseUrl}/sql${queryAuth}`;
+      const { docBaseUrl, authParam, headers } = await getTargetRequestConfig(targetDocId);
+      const cleanSql = sql.trim().replace(/;+$/, '');
+      // Use GET /sql?q=...&auth=... (standard Grist SQL GET endpoint)
+      const url = `${docBaseUrl}/sql?q=${encodeURIComponent(cleanSql)}&${authParam}`;
       try {
         const resp = await fetch(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ sql: sql.trim().replace(/;+$/, '') })
+          method: 'GET',
+          headers: {
+            'Accept': 'application/json',
+            'X-Requested-With': headers['X-Requested-With']
+          }
         });
         if (!resp.ok) {
           const errText = await resp.text();
@@ -245,7 +251,7 @@
         return (data.records || []).map(r => r.fields);
       } catch (err) {
         if (err.message === 'Failed to fetch') {
-          throw new Error(`Failed to fetch (${docBaseUrl}/sql). Check that the Doc ID exists, your API key is valid, and CORS/network allows requests to ${serverRoot}.`);
+          throw new Error(`Failed to fetch (${docBaseUrl}/sql). Check DevTools Network tab to see if Grist rejected the Origin/CORS headers.`);
         }
         throw err;
       }
@@ -384,8 +390,8 @@
       statusEl.textContent = `Truncating history for ${targetDocId}...`;
 
       try {
-        const { docBaseUrl, queryAuth, headers } = await getTargetRequestConfig(targetDocId);
-        const resp = await fetch(`${docBaseUrl}/states/remove${queryAuth}`, {
+        const { docBaseUrl, authParam, headers } = await getTargetRequestConfig(targetDocId);
+        const resp = await fetch(`${docBaseUrl}/states/remove?${authParam}`, {
           method: 'POST',
           headers,
           body: JSON.stringify({ keep })
