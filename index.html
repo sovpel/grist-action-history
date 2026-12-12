@@ -98,9 +98,9 @@
 </head>
 <body>
   <div class="section row">
-    <input id="apiKeyInput" type="password" placeholder="Owner API Key (stored in widget options)" />
+    <input id="apiKeyInput" type="password" placeholder="Owner API Key (stored locally in your browser)" />
     <button id="saveKeyBtn" class="btn-secondary">Save Key</button>
-    <button id="clearKeyBtn" class="btn-secondary" title="Remove key from widget options">Clear</button>
+    <button id="clearKeyBtn" class="btn-secondary" title="Remove key from browser localStorage">Clear</button>
   </div>
 
   <div class="section row">
@@ -129,7 +129,7 @@
   <div id="status">Initializing widget...</div>
 
   <script>
-    const OPTION_API_KEY = 'ownerApiKey';
+    const STORAGE_KEY = 'grist_multi_doc_owner_key';
 
     const apiKeyInput = document.getElementById('apiKeyInput');
     const saveKeyBtn = document.getElementById('saveKeyBtn');
@@ -149,6 +149,24 @@
     let hostBaseUrl = '';
     let isFullAccess = false;
     let initialLoadDone = false;
+
+    function loadSavedKey() {
+      try {
+        return localStorage.getItem(STORAGE_KEY) || '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function saveKeyToStorage(val) {
+      localStorage.setItem(STORAGE_KEY, val);
+    }
+
+    function removeKeyFromStorage() {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+
+    apiKeyInput.value = loadSavedKey();
 
     function parseDocId(raw) {
       const val = (raw || '').trim();
@@ -173,11 +191,16 @@
       if (serverRoot && hostDocId) return;
       const { baseUrl } = await grist.docApi.getAccessToken({ readOnly: false });
       hostBaseUrl = baseUrl.replace(/\/$/, '');
-      hostDocId = await grist.docApi.getDocName();
-      serverRoot = hostBaseUrl.replace(/\/api\/docs\/[^/]+$/, '');
+      const match = hostBaseUrl.match(/^(https?:\/\/.+)\/api\/docs\/([^/?#]+)/);
+      if (match) {
+        serverRoot = match[1];
+        hostDocId = match[2];
+      } else {
+        hostDocId = await grist.docApi.getDocName();
+        serverRoot = hostBaseUrl.replace(/\/api\/docs\/[^/]+$/, '');
+      }
     }
 
-    // Use ?auth= query param to avoid CORS preflight failures on cross-origin/sandboxed iframes
     async function getTargetRequestConfig(targetDocId) {
       await ensureServerInfo();
       const apiKey = apiKeyInput.value.trim();
@@ -189,7 +212,7 @@
         return {
           docBaseUrl: base,
           queryAuth: `?auth=${encodeURIComponent(apiKey)}`,
-          headers: { 'Content-Type': 'application/json' }
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }
         };
       }
 
@@ -198,7 +221,7 @@
         return {
           docBaseUrl: baseUrl.replace(/\/$/, ''),
           queryAuth: `?auth=${encodeURIComponent(token)}`,
-          headers: { 'Content-Type': 'application/json' }
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }
         };
       }
 
@@ -234,6 +257,14 @@
       currentDocBtn.disabled = busy;
     }
 
+    async function getActionHistoryColumns(targetDocId) {
+      const sample = await runSql(targetDocId, "SELECT * FROM _gristsys_ActionHistory LIMIT 1");
+      if (sample.length > 0) {
+        return Object.keys(sample[0]);
+      }
+      return ['actionNum', 'actionHash', 'parentPos', 'linkId', 'body'];
+    }
+
     async function measureTargetDoc() {
       const targetDocId = parseDocId(docIdInput.value);
       if (!targetDocId) {
@@ -247,23 +278,7 @@
       statusEl.textContent = `Measuring ${targetDocId}...`;
 
       try {
-        let columns = [];
-        try {
-          const schemaRows = await runSql(targetDocId, "SELECT name FROM pragma_table_info('_gristsys_ActionHistory')");
-          columns = schemaRows.map(r => r.name);
-        } catch (schemaErr) {
-          if (schemaErr.message.startsWith('Failed to fetch')) throw schemaErr;
-          const sample = await runSql(targetDocId, "SELECT * FROM _gristsys_ActionHistory LIMIT 1");
-          if (sample.length > 0) columns = Object.keys(sample[0]);
-        }
-
-        if (columns.length === 0) {
-          actionCountEl.textContent = '0';
-          totalSizeEl.textContent = '0 B';
-          statusEl.textContent = 'Table is empty.';
-          return;
-        }
-
+        const columns = await getActionHistoryColumns(targetDocId);
         const rowExpr = columns.map(buildColumnSizeExpr).join(' + ');
         const rows = await runSql(
           targetDocId,
@@ -290,16 +305,8 @@
       ]
     });
 
-    grist.onOptions(async (options, interaction) => {
+    grist.onOptions(async (_options, interaction) => {
       isFullAccess = Boolean(interaction && interaction.accessLevel === 'full');
-      saveKeyBtn.disabled = !isFullAccess;
-      clearKeyBtn.disabled = !isFullAccess;
-
-      if (options && typeof options[OPTION_API_KEY] === 'string') {
-        apiKeyInput.value = options[OPTION_API_KEY];
-      } else if (!options || !(OPTION_API_KEY in options)) {
-        apiKeyInput.value = '';
-      }
 
       if (!initialLoadDone) {
         initialLoadDone = true;
@@ -329,21 +336,21 @@
     saveKeyBtn.addEventListener('click', async () => {
       const key = apiKeyInput.value.trim();
       try {
-        await grist.setOption(OPTION_API_KEY, key);
-        statusEl.textContent = 'API key saved to widget options.';
+        saveKeyToStorage(key);
+        statusEl.textContent = 'API key saved to browser localStorage.';
         if (docIdInput.value.trim()) await measureTargetDoc();
       } catch (err) {
-        statusEl.textContent = `Failed to save option: ${err.message}`;
+        statusEl.textContent = `Browser storage error: ${err.message}`;
       }
     });
 
-    clearKeyBtn.addEventListener('click', async () => {
+    clearKeyBtn.addEventListener('click', () => {
       try {
-        await grist.setOption(OPTION_API_KEY, '');
+        removeKeyFromStorage();
         apiKeyInput.value = '';
-        statusEl.textContent = 'API key cleared from widget options.';
+        statusEl.textContent = 'API key removed from browser localStorage.';
       } catch (err) {
-        statusEl.textContent = `Failed to clear option: ${err.message}`;
+        statusEl.textContent = `Browser storage error: ${err.message}`;
       }
     });
 
